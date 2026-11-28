@@ -1,120 +1,144 @@
 # AnkiDroid Integration Architecture
 
-This document describes the new AnkiDroid integration architecture that provides both API-based and intent-based card creation with automatic fallback support.
+This document describes the AnkiDroid integration: API-based card creation via AnkiDroid's
+AddContentApi, with an intent-based backend used only when the API itself is unavailable or when the
+user picks it explicitly.
+
+All code lives in `app/src/main/java/com/glosdalen/app/backend/anki/`.
 
 ## Overview
 
-The architecture follows the **Strategy Pattern** with three main components:
-
-1. **AnkiRepository** - Main interface for AnkiDroid operations
-2. **AnkiApiRepository** - Preferred implementation using AnkiDroid AddContentApi
-3. **AnkiIntentRepository** - Fallback implementation using ACTION_SEND intents
+1. **AnkiRepository** - Concrete `@Singleton` that ViewModels inject; picks a backend per call
+2. **AnkiBackend** - Interface implemented by both backends (`isAnkiDroidAvailable`, `createCard`, `createCards`)
+3. **AnkiApiRepository** - Preferred backend using AnkiDroid AddContentApi (through the `AnkiContentApi` seam)
+4. **AnkiIntentRepository** - Backend using `ACTION_SEND` intents
+5. **chooseAnkiImplementation** - Pure selection rule used by `AnkiRepository`
 
 ## Architecture Diagram
 
 ```
-┌─────────────────┐
-│   SearchViewModel │
-└─────┬───────────┘
+┌──────────────────────────────────────────────┐
+│ DeepLSearchViewModel, CopilotChatViewModel,  │
+│ CopilotKnowledgeViewModel, Anki*ViewModel    │
+└─────┬────────────────────────────────────────┘
       │ injects
       ▼
-┌─────────────────┐
-│  AnkiRepository │ ◄─── Interface
-└─────┬───────────┘
-      │ implements
+┌──────────────────────────────┐
+│ AnkiRepository  (@Singleton) │
+├──────────────────────────────┤
+│ + isAnkiDroidAvailable()     │
+│ + isApiPermissionGranted()   │
+│ + isApiEndpointAvailable()   │
+│ + createCard()               │
+│ + createCards()              │
+│ + createCardViaIntent()      │
+└─────┬────────────────────────┘
+      │ chooseAnkiImplementation(apiAvailable, apiPermitted, intentAvailable)
       ▼
-┌─────────────────────┐
-│ AnkiRepositoryImpl  │ ◄─── Strategy Coordinator
-├─────────────────────┤
-│ + getBestAvailable()│
-│ + createCard()      │
-│ + createCards()     │
-└─────┬───┬───────────┘
-      │   │
-      │   └─────────────────┐
-      ▼                     ▼
-┌──────────────────┐  ┌─────────────────────┐
-│AnkiApiRepository │  │AnkiIntentRepository │
-├──────────────────┤  ├─────────────────────┤
-│+ AddContentApi   │  │+ ACTION_SEND intent │
-│+ Permissions     │  │+ Legacy support     │
-│+ Batch operations│  │+ Fallback mode      │
-└──────────────────┘  └─────────────────────┘
+┌──────────────────────┐
+│ AnkiBackend          │ ◄─── Interface
+└─────┬───────┬────────┘
+      │       │ implements
+      ▼       ▼
+┌──────────────────────┐  ┌──────────────────────┐
+│ AnkiApiRepository    │  │ AnkiIntentRepository │
+├──────────────────────┤  ├──────────────────────┤
+│ + AnkiContentApi     │  │ + ACTION_SEND intent │
+│ + Permissions        │  │ + front/back only    │
+│ + Deck/model setup   │  │                      │
+│ + Batch addNotes     │  │                      │
+│ + Audio              │  │                      │
+└──────────────────────┘  └──────────────────────┘
 ```
 
 ## Implementation Selection Logic
 
-The `AnkiRepositoryImpl` automatically selects the best available implementation:
+`AnkiRepository.createCard` / `createCards` / `isAnkiDroidAvailable` resolve a backend on every call,
+using `chooseAnkiImplementation` (`AnkiRepository.kt`):
 
-1. **API First**: Tries AnkiDroid AddContentApi
-   - Checks if AnkiDroid package is available
-   - Verifies API permissions are granted
-   - Handles permission requests automatically
+1. **API First**: Uses AnkiDroid AddContentApi when available and permitted
+   - Checks if the AnkiDroid package is available and the API is constructible
+   - If the permission is missing, triggers the permission request once (`triggerPermissionRequest`)
 
-2. **Intent Fallback**: Falls back to ACTION_SEND intents
+2. **Intent only when the API is unavailable**
    - Only when the AnkiDroid API itself is unavailable
    - If the API is available but permission is denied, card creation fails with
      `AnkiError.PermissionDenied` instead (the intent drops deck, note type, tags and audio,
      so silently substituting it would misreport success)
    - Users can still pick the intent path explicitly ("Via Intent" → `createCardViaIntent`)
-   - Single card creation only
 
-3. **Graceful Degradation**: Reports unavailable state
-   - When AnkiDroid is not installed
-   - Provides install intent for Play Store
+3. **Unavailable**: `AnkiError.AnkiDroidNotInstalled`
+   - When neither backend detects AnkiDroid
+
+There is no retry or fallback after a backend has been chosen: a failure from the chosen backend is
+returned as `Result.failure`.
 
 ## Key Features
 
-### API Implementation Benefits
-- **Batch Operations**: Can create multiple cards efficiently
+### API Backend
+- **Batch Operations**: `createCards` groups cards by (`deckName`, `noteType`) and makes one `addNotes`
+  call per group; `createCard` delegates to it. Not atomic: it stops at the first failing group and returns
+  `Result.failure`, but groups processed before it are already in AnkiDroid
 - **Direct Database**: No user intervention required
-- **Custom Models**: Can create app-specific note types
+- **Deck/Note Type Setup**: Creates missing decks; resolves `AnkiNoteType` models (including localized
+  "Basic (and reversed card)" names via `findReversedModel`)
+- **Audio**: Attaches `frontAudio` / `backAudio` as `[sound:...]` tags
 - **Better UX**: Silent operation, stays in app
 
-### Intent Implementation Benefits  
-- **Universal Compatibility**: Works with all AnkiDroid versions
+### Intent Backend
 - **No Permissions**: Uses standard Android sharing
-- **Reliable Fallback**: Always available when AnkiDroid installed
-- **User Control**: User sees and can modify cards
+- **User Control**: User sees and can modify the card in AnkiDroid
+- **Limits**: Sends only `front` (subject) and `back` (text); deck, note type, tags and audio are dropped.
+  `createCards` sends one intent per card.
 
-### Smart Features
-- **Automatic Selection**: Chooses best available method
-- **Permission Handling**: Requests API permissions when needed
-- **Error Recovery**: Falls back gracefully on failures
-- **Logging**: Comprehensive logging for debugging
+### Behaviour
+- **Automatic Selection**: `chooseAnkiImplementation` picks the backend; rules above
+- **Permission Handling**: Requests API permission when needed; denial is reported as `AnkiError.PermissionDenied`
+- **Fail Loudly**: Errors surface as `Result.failure(AnkiError)`; map to UI text with
+  `AnkiError.toUserMessage()` / `Throwable.toCardCreationErrorMessage()`
+- **Logging**: Per-class log tags (see Troubleshooting)
 
 ## Usage Examples
 
 ### Basic Card Creation
 ```kotlin
 val card = AnkiCard(
-    fields = mapOf(
-        "Front" to "German Word",
-        "Back" to "Swedish Translation"
-    ),
+    noteType = AnkiNoteType.BASIC,
+    front = "German Word",
+    back = "Swedish Translation",
     deckName = "German::Swedish",
-    tags = listOf("vocab", "de", "sv")
+    tags = listOf("vocab", "de", "sv"),
+    frontAudio = null, // optional File
+    backAudio = null   // optional File
 )
 
-val result = ankiRepository.createCard(card)
+val result: Result<Unit> = ankiRepository.createCard(card)
+result.onFailure { error -> showError(error.toCardCreationErrorMessage()) }
 ```
 
 ### Batch Card Creation
 ```kotlin
 val cards = listOf(
-    AnkiCard(fields = mapOf("Front" to "Hund", "Back" to "hund")),
-    AnkiCard(fields = mapOf("Front" to "Katze", "Back" to "katt"))
+    AnkiCard(noteType = AnkiNoteType.BASIC, front = "Hund", back = "hund", deckName = deck),
+    AnkiCard(noteType = AnkiNoteType.BASIC_AND_REVERSED, front = "Katze", back = "katt", deckName = deck)
 )
 
 val result = ankiRepository.createCards(cards)
 ```
 
+### Explicit Intent Path
+```kotlin
+// "Via Intent" button: bypasses selection; only front/back reach AnkiDroid
+val result = ankiRepository.createCardViaIntent(card)
+```
+
 ### Check Availability
 ```kotlin
 if (ankiRepository.isAnkiDroidAvailable()) {
-    // AnkiDroid is ready for card creation
-    val implementationType = ankiRepository.getImplementationType()
-    val supportsBatch = ankiRepository.supportsBatchOperations()
+    // AnkiDroid installed; true even when the API permission is missing,
+    // so card actions stay visible and the user gets the permission error.
+    val permitted = ankiRepository.isApiPermissionGranted()
+    val apiEndpoint = ankiRepository.isApiEndpointAvailable()
 }
 ```
 
@@ -151,26 +175,30 @@ repositories {
 
 ## Error Handling
 
-The architecture provides comprehensive error handling:
+Errors are `AnkiError` subtypes (`AnkiCard.kt`); `toUserMessage()` is exhaustive over them:
 
 ```kotlin
-sealed class AnkiError : Exception() {
-    object AnkiDroidNotInstalled : AnkiError()
-    data class ApiNotAvailable(val reason: String) : AnkiError()
-    data class PermissionDenied(val reason: String) : AnkiError()
-    data class CardCreationFailed(val reason: String) : AnkiError()
-    // ... other error types
+sealed class AnkiError(message: String? = null) : Exception(message) {
+    object AnkiDroidNotInstalled : AnkiError("AnkiDroid is not installed")
+    data class IntentFailed(val reason: String?) : AnkiError(reason)
+    data class ApiNotAvailable(val reason: String) : AnkiError(reason)
+    data class PermissionDenied(val reason: String) : AnkiError(reason)
+    data class ApiError(val reason: String) : AnkiError(reason)
+    data class DeckCreationFailed(val reason: String) : AnkiError(reason)
+    data class ModelCreationFailed(val reason: String) : AnkiError(reason)
+    data class CardCreationFailed(val reason: String) : AnkiError(reason)
 }
 ```
 
 ## Testing
 
-### Unit Tests
-- Repository interface compliance
-- Error handling scenarios
-- Implementation selection logic
+### Unit Tests (`app/src/test/java/com/glosdalen/app/backend/anki/`)
+- `AnkiBackendSelectionTest` - `chooseAnkiImplementation` rules
+- `AnkiApiRepositoryTest` - API backend against a fake `AnkiContentApi`
+- `AnkiErrorMessageTest` - user-facing error messages
+- `AddNotesCheckedTest` - `addNotes` result checking
 
-### Integration Tests  
+### Manual / Device Testing
 - AnkiDroid availability detection
 - Card creation with real AnkiDroid app
 - Permission request flows
@@ -178,19 +206,19 @@ sealed class AnkiError : Exception() {
 ## Maintenance Guidelines
 
 ### Adding New Features
-1. Extend the `AnkiRepository` interface
-2. Implement in both API and Intent repositories
-3. Update the coordinator logic if needed
-4. Add comprehensive tests
+1. Add the operation to `AnkiBackend` if both backends must support it
+2. Implement it in `AnkiApiRepository` and `AnkiIntentRepository`
+3. Expose it from `AnkiRepository`; change `chooseAnkiImplementation` only if selection rules change
+4. Add a new `AnkiError` subtype if needed (the compiler then forces a `toUserMessage()` branch)
+5. Add tests
 
 ### Handling AnkiDroid Updates
-- API changes: Update `AnkiApiRepositoryImpl`
-- Intent changes: Update `AnkiIntentRepositoryImpl`  
-- Fallback ensures continued functionality
+- API changes: Update `AnkiContentApi` / `AnkiDroidContentApi` and `AnkiApiRepository`
+- Intent changes: Update `AnkiIntentRepository`
 
 ### Performance Considerations
-- API implementation is preferred for performance
-- Intent implementation adds user interaction overhead
+- API backend is preferred for performance
+- Intent backend adds user interaction overhead
 - Batch operations only available via API
 
 ## Future Enhancements
@@ -204,13 +232,12 @@ sealed class AnkiError : Exception() {
 ## Troubleshooting
 
 ### Common Issues
-1. **Permission Denied**: Ensure user grants API permission
-2. **API Unavailable**: Check AnkiDroid version compatibility  
-3. **Intent Failures**: Verify AnkiDroid can handle ACTION_SEND
-4. **Batch Failures**: Fall back to individual card creation
+1. **Permission Denied**: Ensure user grants API permission (`AnkiError.PermissionDenied`)
+2. **API Unavailable**: Check AnkiDroid version compatibility
+3. **Intent Failures**: Verify AnkiDroid can handle ACTION_SEND (`AnkiError.IntentFailed`)
 
 ### Debug Information
-- Check logs with tag "AnkiRepositoryImpl"
-- Verify implementation type selection
+- Check logs with tags "AnkiRepository" (selection), "AnkiApiRepository" and "AnkiIntentRepository"
+- "API available" / "API permitted" log lines show the inputs to `chooseAnkiImplementation`
 - Monitor permission grant/deny flows
 - Test with AnkiDroid API disabled in settings
